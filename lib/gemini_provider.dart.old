@@ -1,0 +1,131 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_ai_toolkit/flutter_ai_toolkit.dart';
+import 'package:google_generative_ai/google_generative_ai.dart' as genai;
+
+/// Custom LLM provider for Google Gemini AI using API key from Google AI Studio.
+///
+/// This provider acts as a bridge between flutter_ai_toolkit (UI) and
+/// google_generative_ai (API), translating between their different data formats.
+class GeminiProvider extends LlmProvider with ChangeNotifier {
+  GeminiProvider({
+    required genai.GenerativeModel model,
+    Iterable<ChatMessage>? history,
+  })  : _model = model,
+        _history = List<ChatMessage>.from(history ?? []) {
+    // Initialize chat session with existing history (if any)
+    // This allows the AI to remember previous conversation context
+    _chat = _model.startChat(
+      history: _history.map(_toChatMessage).toList(),
+    );
+  }
+
+  /// The Gemini AI model instance that generates responses
+  final genai.GenerativeModel _model;
+
+  /// List storing all chat messages (user + AI responses)
+  /// This is the "memory" of the conversation
+  final List<ChatMessage> _history;
+
+  /// Active chat session that maintains conversation context
+  /// Each message sent through this session includes previous history
+  late genai.ChatSession _chat;
+
+  /// Generates a one-off response without using chat history
+  /// Used for stateless queries that don't need conversation context
+  @override
+  Stream<String> generateStream(
+    String prompt, {
+    Iterable<Attachment> attachments = const [],
+  }) async* {
+    // Convert prompt + attachments to Gemini API format
+    final content = _createContent(prompt, attachments);
+    // Call Gemini API and get streaming response
+    final response = _model.generateContentStream([content]);
+
+    // Yield each text chunk as it arrives from the API
+    await for (final chunk in response) {
+      final text = chunk.text;
+      if (text != null) yield text;
+    }
+  }
+
+  /// Sends a message as part of an ongoing conversation (uses history)
+  /// This is the main method used by LlmChatView for multi-turn chats
+  @override
+  Stream<String> sendMessageStream(
+    String prompt, {
+    Iterable<Attachment> attachments = const [],
+  }) async* {
+    // 1. Add user's message to history
+    final userMessage = ChatMessage.user(prompt, attachments);
+    // 2. Create empty LLM message (will be filled as response streams in)
+    final llmMessage = ChatMessage.llm();
+    // 3. Add both to history immediately (UI shows them right away)
+    _history.addAll([userMessage, llmMessage]);
+
+    // 4. Convert to Gemini API format and send to chat session
+    final content = _createContent(prompt, attachments);
+    final response = _chat.sendMessageStream(content);
+
+    // 5. As each chunk arrives, append it to the LLM message and yield it
+    yield* response.map((chunk) {
+      final text = chunk.text;
+      if (text != null) {
+        llmMessage.append(text); // Build up the response text
+        return text; // Send to UI for display
+      }
+      return '';
+    }).where((text) => text.isNotEmpty); // Filter out empty chunks
+
+    // 6. Notify listeners that history changed (for UI updates)
+    notifyListeners();
+  }
+
+  /// Helper: Converts prompt + attachments to Gemini API Content format
+  genai.Content _createContent(String prompt, Iterable<Attachment> attachments) {
+    final parts = <genai.Part>[
+      genai.TextPart(prompt), // The text prompt
+      ...attachments.map(_partFrom), // Any file/link attachments
+    ];
+    return genai.Content.multi(parts);
+  }
+
+  /// Helper: Converts flutter_ai_toolkit Attachment to Gemini API Part
+  static genai.Part _partFrom(Attachment attachment) {
+    return switch (attachment) {
+      // File with bytes (images, PDFs, etc.) → DataPart
+      FileAttachment(:final mimeType, :final bytes) =>
+        genai.DataPart(mimeType, bytes),
+      // URL link → FilePart
+      LinkAttachment(:final url) => genai.FilePart(url),
+    };
+  }
+
+  /// Helper: Converts flutter_ai_toolkit ChatMessage to Gemini API Content
+  /// Used when initializing chat session with history
+  static genai.Content _toChatMessage(ChatMessage message) {
+    // Map user/llm origin to 'user'/'model' role for Gemini API
+    final role = message.origin == MessageOrigin.user ? 'user' : 'model';
+    final parts = <genai.Part>[
+      if (message.text != null) genai.TextPart(message.text!),
+      ...message.attachments.map(_partFrom),
+    ];
+    return genai.Content(role, parts);
+  }
+
+  /// Getter: Returns current chat history
+  @override
+  Iterable<ChatMessage> get history => _history;
+
+  /// Setter: Replaces entire chat history (useful for loading saved conversations)
+  @override
+  set history(Iterable<ChatMessage> history) {
+    _history.clear();
+    _history.addAll(history);
+    // Restart chat session with new history so AI knows the context
+    _chat = _model.startChat(
+      history: _history.map(_toChatMessage).toList(),
+    );
+    notifyListeners(); // Notify UI to refresh
+  }
+}
